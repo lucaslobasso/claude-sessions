@@ -22,8 +22,13 @@ The limit-revive plugin watches the 5-hour and weekly usage limits and resumes t
 
 ## Modes
 
-- `mode` (5-hour, and a weekly reset within the revive window): `resume-only` resumes only a turn that died on the limit; `finish-turn` lets the turn finish and holds new prompts until the reset; `stop-now` aborts the running turn at the threshold and resumes it later.
-- `weeklyMode` (weekly reset further away): `finish-turn` lets the turn finish and drops new prompts with the reset time; `stop-now` aborts the running turn once; `notify-only` only shows a toast and adds a note.
+- `mode` (5-hour, and a weekly reset within the revive window): `resume-only` (default) resumes only a turn that died on the limit; `stop-now` aborts the turn that is running when the threshold is crossed and resumes it later.
+- `weeklyMode` (weekly reset further away): `notify-only` (default) only shows a toast and adds a note; `stop-now` aborts the running turn once.
+- Both thresholds default to 100%. A prompt the person types is never held, dropped or stopped, in any mode.
+
+## When the person wants it to stop
+
+`/limit-revive cancel` (this session) and `/limit-revive off` (every session) work without this tool. If the person cannot run them, they can create the file `~/.claude/limit-revive.off` from a shell (on Windows also `Get-ScheduledTask -TaskName 'ClaudeLimitRevive_*' | Unregister-ScheduledTask -Confirm:$false`); while it exists the plugin does nothing. Deleting it, or `/limit-revive on`, switches it back on.
 
 ## When a threshold is crossed
 

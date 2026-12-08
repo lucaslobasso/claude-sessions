@@ -1,7 +1,7 @@
 {
   "name": "limit-revive",
-  "version": "2.0.0",
-  "description": "When the 5-hour or weekly usage limit passes a set percent with work unfinished, resume the session automatically at reset + N minutes; when the weekly reset is too far off, stop cleanly instead.",
+  "version": "3.0.0",
+  "description": "When the 5-hour or weekly usage limit cuts off unfinished work, resume the session automatically at reset + N minutes. Never holds or drops a prompt you type.",
   "author": {
     "name": "Lucas Lobasso",
     "url": "https://github.com/lucaslobasso"
@@ -21,8 +21,8 @@
     "thresholdPercent": {
       "type": "number",
       "title": "Threshold (%)",
-      "description": "5-hour usage percent at which limit-revive gets involved.",
-      "default": 90
+      "description": "5-hour usage percent at which limit-revive acts on the turn that is running.",
+      "default": 100
     },
     "delayMinutes": {
       "type": "number",
@@ -33,10 +33,9 @@
     "mode": {
       "type": "string",
       "title": "Mode",
-      "description": "resume-only: never interrupt, resume only a turn that died on the limit. finish-turn: let the turn finish, hold new prompts until reset. stop-now: abort the running turn at the threshold and resume it later.",
+      "description": "resume-only: never interrupt, resume only a turn that died on the limit. stop-now: abort the turn that is running when the threshold is crossed and resume it later. A prompt you type is never held, dropped or stopped.",
       "options": [
         "resume-only",
-        "finish-turn",
         "stop-now"
       ],
       "default": "resume-only"
@@ -62,25 +61,24 @@
     "weeklyThresholdPercent": {
       "type": "number",
       "title": "Weekly threshold (%)",
-      "description": "Weekly usage percent at which limit-revive gets involved.",
-      "default": 95
+      "description": "Weekly usage percent at which limit-revive acts on the turn that is running.",
+      "default": 100
     },
     "weeklyReviveWithinHours": {
       "type": "number",
       "title": "Weekly revive window (hours)",
-      "description": "If the weekly limit resets within this many hours, wait for it and resume like the 5-hour revive (same mode, delay and Windows task). If it resets later, stop as Weekly mode says and schedule nothing.",
+      "description": "If the weekly limit resets within this many hours, wait for it and resume like the 5-hour revive (same mode, delay and Windows task). If it resets later, schedule nothing and act as Weekly mode says.",
       "default": 12
     },
     "weeklyMode": {
       "type": "string",
       "title": "Weekly mode",
-      "description": "When the weekly reset is further away than the revive window. finish-turn: let the running turn finish, then hold off new prompts until the reset. stop-now: abort the running turn once. notify-only: a toast and a note to Claude, nothing stopped. /limit-revive cancel pushes through until the reset.",
+      "description": "When the weekly reset is further away than the revive window. notify-only: a toast and a note to Claude to finish the step cleanly. stop-now: abort the turn that is running when the threshold is crossed, once. A prompt you type is never held, dropped or stopped.",
       "options": [
-        "finish-turn",
-        "stop-now",
-        "notify-only"
+        "notify-only",
+        "stop-now"
       ],
-      "default": "finish-turn"
+      "default": "notify-only"
     }
   }
 }

@@ -2,6 +2,27 @@
 
 All notable changes to this project. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## limit-revive [3.0.0] - 2026-12-08
+
+### Changed
+- **A prompt you type is never held, dropped or stopped**, in any mode. Typed while usage is over a threshold, it goes
+  through, and the turn it starts is not stopped either: the plugin only acts on a turn that is already running when
+  a threshold is crossed.
+- `thresholdPercent` and `weeklyThresholdPercent` default to `100` (were 90 and 95).
+- `weeklyMode` defaults to `notify-only` (was `finish-turn`).
+
+### Removed
+- `finish-turn` from `mode` (it held prompts until the reset) and from `weeklyMode` (it dropped them). An old
+  `finish-turn` setting falls back to `resume-only` / `notify-only`. Held prompts are gone with it: a revive always
+  sends `resumePrompt`.
+
+### Added
+- Cancel without the model tool: `/limit-revive off` and `/limit-revive on`, and the off file
+  `~/.claude/limit-revive.off` (or `$CLAUDE_CONFIG_DIR/limit-revive.off`). While it exists the plugin does nothing in
+  any session and drops a pending revive before it fires. It can be created from any shell; the README has the
+  one-liners, including removing the Windows tasks.
+- `/limit-revive status` shows when the plugin is switched off.
+
 ## 2026-11-20: claude-limit-revive becomes claude-sessions
 
 The repository is now the `claude-sessions` marketplace with three plugins under `plugins/`. Install ids change from

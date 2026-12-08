@@ -4,8 +4,9 @@ Claude Code marketplace `claude-sessions` (this repo, formerly claude-limit-revi
 under `plugins/`:
 
 - `limit-revive`: resumes a session after the 5-hour limit resets, and after the weekly limit when its reset is
-  within `weeklyReviveWithinHours` (otherwise it stops at the weekly threshold per `weeklyMode`). Tool `limit_revive`,
-  command `/limit-revive`, Windows Task Scheduler fallback.
+  within `weeklyReviveWithinHours` (otherwise nothing is scheduled and `weeklyMode` decides). Tool `limit_revive`,
+  command `/limit-revive` (`status|cancel|now|off|on`), off file `~/.claude/limit-revive.off`, Windows Task Scheduler
+  fallback.
 - `context-handoff`: past a context-fill threshold, Claude writes a handoff file to `~/.claude/handoffs/`, and a new
   session starts on the same model in auto mode. That session reads the file, then deletes it. Tool `context_handoff`,
   command `/context-handoff`.
@@ -17,8 +18,10 @@ Each plugin is self-contained: `.claude-plugin/plugin.json`, `hooks/register.ts`
 context-handoff each carry their own copy of the exe helpers (`pickExecutable`, `resolveExe`, `forCommandLine`, the
 wt / `claude --bg` launch). **Keep those copies identical.**
 
-- Rule that must hold (limit-revive): a timer is only valid while there is unfinished work. A turn that finishes
-  normally, or a prompt the user types, cancels the timer and the OS task.
+- Rules that must hold (limit-revive): a timer is only valid while there is unfinished work. A turn that finishes
+  normally, or a prompt the user types, cancels the timer and the OS task. A prompt the user types is **never** held,
+  dropped or stopped, in any mode: only a turn already running when a threshold is crossed may be stopped. Thresholds
+  default to 100. Cancelling must never depend on the `limit_revive` tool (the command and the off file don't).
 - Try changes: `claude --plugin-dir plugins/<name>` (not alongside a marketplace install of the same plugin: hooks
   fire twice).
 - Check: `claude plugin validate .claude-plugin/marketplace.json`, then `claude plugin validate plugins/<name>` and

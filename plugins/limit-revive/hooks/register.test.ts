@@ -24,6 +24,8 @@ type World = {
   deleted: string[]
   /** What each registered task starts: executable, arguments, working directory. */
   actions: { exe: string; args: string; cwd: string }[]
+  /** Files that exist, by name (the off switch). */
+  files: Set<string>
 }
 
 /**
@@ -35,6 +37,8 @@ type Host = {
   jobDir?: string
   where?: Record<string, string>
   week?: Partial<SessionRateLimit>
+  /** The model tool could not be registered (its server is gone). */
+  noTool?: boolean
 }
 const limitsOf = (world: World) =>
   [world.five, world.week].filter((limit): limit is SessionRateLimit => limit !== undefined)
@@ -43,7 +47,7 @@ const FOUND = { claude: 'C:\\bin\\claude\r\nC:\\bin\\claude.exe\r\n', wt: `${WT}
 
 /** Stands for the engine beneath the plugin, recording what it is asked. */
 function engine(on: On, five?: Partial<SessionRateLimit>, host: Host = {}) {
-  const { os = 'Windows_NT', jobDir, where = FOUND, week } = host
+  const { os = 'Windows_NT', jobDir, where = FOUND, week, noTool } = host
   const world: World = {
     five: five ? { kind: 'five_hour', percentUsed: 50, resetsAt: RESET, ...five } : undefined,
     week: week ? { kind: 'seven_day', percentUsed: 50, resetsAt: WEEK_NEAR, ...week } : undefined,
@@ -53,6 +57,7 @@ function engine(on: On, five?: Partial<SessionRateLimit>, host: Host = {}) {
     created: [],
     deleted: [],
     actions: [],
+    files: new Set(),
   }
   const clock = mock.clock(on, { now: T0 })
   mock.store(on)
@@ -68,10 +73,32 @@ function engine(on: On, five?: Partial<SessionRateLimit>, host: Host = {}) {
     world.notes.push(block?.text ?? '')
     return next(e)
   })
-  on('tool.register', (_, e) => ({ value: { tool: `mcp__limit-revive__${e.name}` } }))
+  on('tool.register', (_, e) => {
+    if (noTool) throw new Error('MCP server disconnected')
+    return { value: { tool: `mcp__limit-revive__${e.name}` } }
+  })
+  // The fixtures use Windows paths; on a Linux host (CI) the engine may resolve
+  // them against the plugin folder, so files are known by their last name.
+  const nameOf = (path: string) => path.split(/[\\/]/).pop() ?? path
+  on('fs.exists', (_, e) => ({ value: world.files.has(nameOf(e.path)) }))
+  on('fs.write', (_, e) => {
+    world.files.add(nameOf(e.path))
+    return { value: undefined }
+  })
+  on('fs.remove', (_, e) => {
+    world.files.delete(nameOf(e.path))
+    return { value: undefined }
+  })
   on('session.id', () => ({ value: 'abcdef1234567890' }))
   on('env.get', (_, e) => ({
-    value: e.name === 'OS' ? os : e.name === 'CLAUDE_JOB_DIR' ? jobDir : undefined,
+    value:
+      e.name === 'OS'
+        ? os
+        : e.name === 'CLAUDE_JOB_DIR'
+          ? jobDir
+          : e.name === 'USERPROFILE'
+            ? 'C:\\Users\\me'
+            : undefined,
   }))
   on('command.register', () => ({ value: { command: 'limit-revive' } }))
   on('ui.status', () => ({ value: undefined }))
@@ -133,8 +160,16 @@ const complete = ($: Engine, turnId: string, reason: 'answer' | 'error' | 'abort
 const typed = ($: Engine, text: string) =>
   $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
 
+const runCommand = ($: Engine, args: string) =>
+  $.command.run({
+    command: 'limit-revive',
+    args,
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 120 },
+  }) as Promise<{ text?: string }>
+
 test('over the threshold but the turn just finished: no timer, nothing resumed', async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 93 })
+  const { world, clock } = engine(on, { percentUsed: 100 })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await measure($, world)
@@ -200,7 +235,7 @@ test('a person typing while a revive is pending cancels it', async ($, on) => {
 test('stop-now aborts the running turn at the threshold and resumes later', {
   options: { mode: 'stop-now', windowsFallback: false },
 }, async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 91 })
+  const { world, clock } = engine(on, { percentUsed: 100 })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await measure($, world)
@@ -215,20 +250,51 @@ test('stop-now aborts the running turn at the threshold and resumes later', {
   expect(world.submits.length).toBe(1)
 })
 
-test('finish-turn holds a prompt typed over the threshold and sends it at revive', {
-  options: { mode: 'finish-turn', delayMinutes: 0, windowsFallback: false },
+test('stop-now below the threshold: the running turn goes on', {
+  options: { mode: 'stop-now' },
 }, async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 95 })
+  const { world } = engine(on, { percentUsed: 99 })
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await measure($, world)
+  expect(world.aborts).toEqual([])
+  expect(world.notes).toEqual([])
+})
+
+test('stop-now: a prompt typed over the threshold goes through and its turn is not stopped', {
+  options: { mode: 'stop-now', windowsFallback: false },
+}, async ($, on) => {
+  const { world } = engine(on, { percentUsed: 100 })
   await start($)
   await measure($, world)
 
-  const held = await typed($, 'next: write the tests')
-  expect('drop' in held).toBe(true)
-  expect(world.submits).toEqual([])
-
-  world.five = { kind: 'five_hour', percentUsed: 0, resetsAt: '2026-11-15T19:00:00Z' }
-  await clock.set(Date.parse(RESET))
+  const sent = await typed($, 'next: write the tests')
+  expect('drop' in sent).toBe(false)
   expect(world.submits).toEqual(['next: write the tests'])
+
+  await $.turn.start({ text: 'next: write the tests', turnId: 't2' })
+  await measure($, world)
+  expect(world.aborts).toEqual([])
+})
+
+test('the old finish-turn setting no longer holds prompts', {
+  options: { mode: 'finish-turn', weeklyMode: 'finish-turn' },
+}, async ($, on) => {
+  const { world } = engine(on, { percentUsed: 100 }, { week: { percentUsed: 100, resetsAt: WEEK_FAR } })
+  await start($)
+  await measure($, world)
+
+  const sent = await typed($, 'one more thing')
+  expect('drop' in sent).toBe(false)
+  expect(world.submits).toEqual(['one more thing'])
+})
+
+test('defaults: 5-hour and weekly thresholds are 100%', async ($, on) => {
+  engine(on, { percentUsed: 50 }, { week: { percentUsed: 50 } })
+  await start($)
+  const status = await runCommand($, 'status')
+  expect(String(status.text)).toContain('threshold 100%')
+  expect(String(status.text)).toContain('(threshold 100%, notify-only)')
 })
 
 test('still over at fire time with a new reset: re-armed, not submitted', {
@@ -320,7 +386,7 @@ const callTool = ($: Engine, action: string) =>
   $.tool.call({ tool: TOOL, action }) as Promise<{ result?: unknown; deny?: string }>
 
 test('weekly over with its reset within 12 h: arms on the weekly reset + delay', async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 96 } })
+  const { world, clock } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 100 } })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await complete($, 't1', 'error')
@@ -337,20 +403,20 @@ test('weekly over with its reset within 12 h: arms on the weekly reset + delay',
   expect(world.submits).toEqual([PROMPT])
 })
 
-test('weekly far off, finish-turn: prompts dropped, nothing scheduled', async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 97, resetsAt: WEEK_FAR } })
+test('weekly far off, default notify-only: prompts go through, nothing scheduled', async ($, on) => {
+  const { world, clock } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 100, resetsAt: WEEK_FAR } })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await measure($, world)
   expect(world.aborts).toEqual([])
   await complete($, 't1', 'error')
 
-  const dropped = await typed($, 'one more thing')
-  expect('drop' in dropped).toBe(true)
-  expect(String((dropped as { drop: string }).drop)).toContain('weekly limit')
+  const sent = await typed($, 'one more thing')
+  expect('drop' in sent).toBe(false)
+  expect(world.submits).toEqual(['one more thing'])
   expect(world.created).toEqual([])
   await clock.set(Date.parse(WEEK_FAR) + 10 * MIN)
-  expect(world.submits).toEqual([])
+  expect(world.submits).toEqual(['one more thing'])
 
   const status = await callTool($, 'status')
   expect(String(status.result)).toContain('weekly:')
@@ -359,7 +425,7 @@ test('weekly far off, finish-turn: prompts dropped, nothing scheduled', async ($
 test('weekly far off, stop-now: the main turn is aborted once, nothing scheduled', {
   options: { weeklyMode: 'stop-now' },
 }, async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 97, resetsAt: WEEK_FAR } })
+  const { world, clock } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 100, resetsAt: WEEK_FAR } })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await measure($, world)
@@ -377,7 +443,7 @@ test('weekly far off, stop-now: the main turn is aborted once, nothing scheduled
 test('weekly far off, notify-only: no abort, no drop, one note to the model', {
   options: { weeklyMode: 'notify-only' },
 }, async ($, on) => {
-  const { world } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 97, resetsAt: WEEK_FAR } })
+  const { world } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 100, resetsAt: WEEK_FAR } })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await measure($, world)
@@ -392,19 +458,100 @@ test('weekly far off, notify-only: no abort, no drop, one note to the model', {
   expect(world.created).toEqual([])
 })
 
-test('/limit-revive cancel lifts a weekly stop until the reset', async ($, on) => {
-  const { world } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 97, resetsAt: WEEK_FAR } })
+test('weekly far off, stop-now: a prompt typed after the stop goes through, its turn runs', {
+  options: { weeklyMode: 'stop-now' },
+}, async ($, on) => {
+  const { world, clock } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 100, resetsAt: WEEK_FAR } })
   await start($)
-  expect('drop' in (await typed($, 'first'))).toBe(true)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await measure($, world)
+  await clock.advance(0)
+  await complete($, 't1', 'aborted')
 
-  const cancelled = await callTool($, 'cancel')
-  expect(String(cancelled.result)).toContain('Weekly stop lifted')
-  await typed($, 'second')
+  const sent = await typed($, 'second')
+  expect('drop' in sent).toBe(false)
+  await $.turn.start({ text: 'second', turnId: 't2' })
+  await measure($, world)
+  expect(world.aborts).toEqual(['t1'])
   expect(world.submits).toEqual(['second'])
 })
 
+test('/limit-revive cancel lifts a weekly stop until the reset', {
+  options: { weeklyMode: 'stop-now' },
+}, async ($, on) => {
+  const { world } = engine(on, { percentUsed: 50 }, { week: { percentUsed: 100, resetsAt: WEEK_FAR } })
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await measure($, world)
+
+  const cancelled = await callTool($, 'cancel')
+  expect(String(cancelled.result)).toContain('Weekly stop lifted')
+})
+
+// ---- Cancel without the model tool, and the off switch --------------------
+
+test('the command cancels a revive even when the model tool is missing', async ($, on) => {
+  const { world, clock } = engine(on, { percentUsed: 100 }, { noTool: true })
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await complete($, 't1', 'error')
+  expect(world.created).toEqual(['ClaudeLimitRevive_abcdef12'])
+
+  const cancelled = await runCommand($, 'cancel')
+  expect(String(cancelled.text)).toContain('Revive cancelled')
+  expect(world.deleted).toEqual(['ClaudeLimitRevive_abcdef12'])
+  await clock.set(RESUME_AT + MIN)
+  expect(world.submits).toEqual([])
+})
+
+test('the off file, made outside the session, drops a pending revive before it fires', async ($, on) => {
+  const { world, clock } = engine(on, { percentUsed: 100 })
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await complete($, 't1', 'error')
+
+  // Made by hand or from a shell; no tool, no command.
+  world.files.add('limit-revive.off')
+  world.five = { kind: 'five_hour', percentUsed: 0, resetsAt: '2026-11-15T19:00:00Z' }
+  await clock.set(RESUME_AT)
+  expect(world.submits).toEqual([])
+  expect(world.deleted).toEqual(['ClaudeLimitRevive_abcdef12'])
+})
+
+test('switched off: no abort at the threshold, no revive after a limit error', {
+  options: { mode: 'stop-now', weeklyMode: 'stop-now' },
+}, async ($, on) => {
+  const { world, clock } = engine(on, { percentUsed: 100 })
+  world.files.add('limit-revive.off')
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await measure($, world)
+  await clock.advance(0)
+  expect(world.aborts).toEqual([])
+  await complete($, 't1', 'error')
+  expect(world.created).toEqual([])
+  await clock.set(RESUME_AT + MIN)
+  expect(world.submits).toEqual([])
+})
+
+test('/limit-revive off and on: writes and removes the off file', async ($, on) => {
+  const { world } = engine(on, { percentUsed: 100 })
+  await start($)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await complete($, 't1', 'error')
+
+  const off = await runCommand($, 'off')
+  expect(String(off.text)).toContain('off')
+  expect(world.files.has('limit-revive.off')).toBe(true)
+  expect(world.deleted).toEqual(['ClaudeLimitRevive_abcdef12'])
+  expect(String((await runCommand($, 'status')).text)).toContain('OFF')
+
+  await runCommand($, 'on')
+  expect(world.files.has('limit-revive.off')).toBe(false)
+})
+
 test('5-hour limit with the week out and far off: no 5-hour revive', async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 100 }, { week: { percentUsed: 98, resetsAt: WEEK_FAR } })
+  const { world, clock } = engine(on, { percentUsed: 100 }, { week: { percentUsed: 100, resetsAt: WEEK_FAR } })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await complete($, 't1', 'error')
@@ -420,7 +567,7 @@ test('the week runs out before the 5-hour revive fires: it is dropped, not resum
   expect(world.created.length).toBe(1)
 
   world.five = { kind: 'five_hour', percentUsed: 0, resetsAt: '2026-11-15T19:00:00Z' }
-  world.week = { kind: 'seven_day', percentUsed: 99, resetsAt: WEEK_FAR }
+  world.week = { kind: 'seven_day', percentUsed: 100, resetsAt: WEEK_FAR }
   await clock.set(RESUME_AT)
   expect(world.submits).toEqual([])
   expect(world.deleted).toEqual(['ClaudeLimitRevive_abcdef12'])
@@ -430,7 +577,7 @@ test('the week runs out before the 5-hour revive fires: it is dropped, not resum
 test('5-hour limit with the week out but resetting within 12 h: arms on the weekly reset', {
   options: { windowsFallback: false },
 }, async ($, on) => {
-  const { world, clock } = engine(on, { percentUsed: 100 }, { week: { percentUsed: 96 } })
+  const { world, clock } = engine(on, { percentUsed: 100 }, { week: { percentUsed: 100 } })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await complete($, 't1', 'error')
@@ -447,7 +594,7 @@ test('5-hour limit with the week out but resetting within 12 h: arms on the week
 // ---- The model's side ----------------------------------------------------
 
 test('crossing the 5-hour threshold in a turn notes it to the model once', async ($, on) => {
-  const { world } = engine(on, { percentUsed: 92 })
+  const { world } = engine(on, { percentUsed: 100 })
   await start($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await measure($, world)

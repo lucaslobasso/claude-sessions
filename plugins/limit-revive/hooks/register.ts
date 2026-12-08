@@ -12,10 +12,12 @@ const TASK_PREFIX = 'ClaudeLimitRevive_'
 const TASKS_KEY = 'tasks'
 const DEFAULT_PROMPT =
   'The usage limit has reset. Continue exactly where you left off.'
-const MODES = ['resume-only', 'finish-turn', 'stop-now'] as const
+const MODES = ['resume-only', 'stop-now'] as const
 type Mode = (typeof MODES)[number]
-const WEEKLY_MODES = ['finish-turn', 'stop-now', 'notify-only'] as const
+const WEEKLY_MODES = ['notify-only', 'stop-now'] as const
 type WeeklyMode = (typeof WEEKLY_MODES)[number]
+/** The off switch: while this file exists in the Claude config folder, the mod does nothing. */
+const OFF_FILE = 'limit-revive.off'
 /** The model-facing tool: registered as `limit_revive`, called by its full MCP name. */
 const TOOL = 'limit_revive'
 const TOOL_FULL = 'mcp__limit-revive__limit_revive'
@@ -91,9 +93,10 @@ const pickExecutable = (stdout: string) => {
 const REASON_TEXT: Record<PendingReason, string> = {
   'limit-error': 'turn stopped at the limit',
   'aborted-by-mod': 'stopped at the threshold',
-  'held-prompt': 'prompt held',
   requested: 'requested by Claude',
 }
+/** A revive adopted from an older version may carry a reason this one dropped. */
+const reasonText = (reason: string) => REASON_TEXT[reason as PendingReason] ?? 'scheduled'
 const WINDOW_TEXT: Record<LimitWindow, string> = {
   five_hour: '5-hour',
   seven_day: 'weekly',
@@ -101,15 +104,15 @@ const WINDOW_TEXT: Record<LimitWindow, string> = {
 
 // Fixed per activation: register() fills it, and a change of options reloads.
 let cfg = {
-  threshold: 90,
+  threshold: 100,
   delayMs: 5 * MINUTE,
   mode: 'resume-only' as Mode,
   resumePrompt: DEFAULT_PROMPT,
   useOsFallback: true,
   weeklyEnabled: true,
-  weeklyThreshold: 95,
+  weeklyThreshold: 100,
   weeklyWithinMs: 12 * HOUR,
-  weeklyMode: 'finish-turn' as WeeklyMode,
+  weeklyMode: 'notify-only' as WeeklyMode,
 }
 
 // The fallback uses Task Scheduler, so it only runs on Windows (set at session start).
@@ -203,6 +206,40 @@ async function isOverridden($: EngineInterface, now: number) {
   return (await read($, overrideAtom)) > now
 }
 
+/** Keeps the mod out of the way until `until` (ms), never shortening an override in force. */
+async function overrideUntil($: EngineInterface, until: number) {
+  if (until > 0) await update($, overrideAtom, value => Math.max(value, until))
+}
+
+// ---- The off switch -------------------------------------------------------
+// A file anyone can create without the mod's tool or command: by hand, from a
+// shell, or with /limit-revive off. Every session checks it before acting.
+
+const sepOf = (dir: string) => (dir.includes('\\') && !dir.includes('/') ? '\\' : '/')
+
+async function offFilePath($: EngineInterface) {
+  const dir = await $.env.get('CLAUDE_CONFIG_DIR')
+  if (dir) return dir.replace(/[\\/]+$/, '') + sepOf(dir) + OFF_FILE
+  const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME')) || ''
+  const sep = sepOf(home)
+  return home.replace(/[\\/]+$/, '') + sep + '.claude' + sep + OFF_FILE
+}
+
+async function isOff($: EngineInterface) {
+  try {
+    return await $.fs.exists(await offFilePath($))
+  } catch {
+    return false
+  }
+}
+
+/** Off: drop what this session has scheduled. True when the switch is on (the mod is off). */
+async function offNow($: EngineInterface) {
+  if (!(await isOff($))) return false
+  if (await read($, pendingAtom)) await clear($, 'limit-revive is switched off')
+  return true
+}
+
 const resumeText = (pending: Pending) =>
   pending.window === 'seven_day' ? dayTime(pending.resumeAt) : clockTime(pending.resumeAt)
 
@@ -213,7 +250,7 @@ async function refreshStatus($: EngineInterface) {
   const now = await $.clock.now()
   $.ui.status(
     pending
-      ? `⏸ revive at ${resumeText(pending)} (${REASON_TEXT[pending.reason]})`
+      ? `⏸ revive at ${resumeText(pending)} (${reasonText(pending.reason)})`
       : stoppedUntil > now
         ? `⏹ weekly limit, resets ${dayTime(stoppedUntil)}`
         : undefined,
@@ -259,7 +296,7 @@ async function scheduleOsTask($: EngineInterface, pending: Pending) {
     const sessionId = await $.session.id()
     const name = TASK_PREFIX + sessionId.slice(0, 8)
     const at = pending.resumeAt + OS_GRACE_MS
-    const prompt = forCommandLine(pending.heldText ?? cfg.resumePrompt)
+    const prompt = forCommandLine(cfg.resumePrompt)
     const action = await fallbackAction($, sessionId, prompt)
     if (!action) {
       $.ui.toast(`${PLUGIN}: Windows task not scheduled: claude was not found on PATH.`)
@@ -333,7 +370,7 @@ async function endWeeklyStop($: EngineInterface) {
  */
 async function stopForWeek($: EngineInterface, resetsAt: string) {
   const until = Date.parse(resetsAt)
-  const dropped = await clear($)
+  await clear($)
   const fresh = (await read($, weeklyStopAtom)) !== until
   await update($, weeklyStopAtom, () => until)
   await startStopTimer($, until)
@@ -343,13 +380,10 @@ async function stopForWeek($: EngineInterface, resetsAt: string) {
       `${PLUGIN}: weekly limit over ${cfg.weeklyThreshold}%; nothing scheduled, it resets ${dayTime(until)}.`,
     )
   }
-  if (dropped?.heldText) {
-    $.ui.toast(`${PLUGIN}: held prompt not sent (weekly limit): ${dropped.heldText}`)
-  }
   return fresh
 }
 
-type ArmExtra = { heldText?: string; turnId?: string }
+type ArmExtra = { turnId?: string }
 
 async function arm(
   $: EngineInterface,
@@ -375,7 +409,6 @@ async function arm(
     window: target.window,
     resetsAt: target.resetsAt,
     resumeAt: Date.parse(target.resetsAt) + cfg.delayMs,
-    ...(extra.heldText !== undefined ? { heldText: extra.heldText } : {}),
     ...(extra.turnId !== undefined ? { turnId: extra.turnId } : {}),
   }
   if (cfg.useOsFallback && isWindows) {
@@ -384,7 +417,7 @@ async function arm(
   }
   await setPending($, pending)
   await startTimer($, pending)
-  $.ui.toast(`${PLUGIN}: ${REASON_TEXT[reason]}; resuming at ${resumeText(pending)}.`)
+  $.ui.toast(`${PLUGIN}: ${reasonText(reason)}; resuming at ${resumeText(pending)}.`)
   if (isBackground && !pending.taskName) {
     $.ui.toast(
       `${PLUGIN}: a background session is retired when idle; without the Windows task it may not resume.`,
@@ -409,6 +442,7 @@ async function revive($: EngineInterface, force: boolean) {
   timer = undefined
   const pending = await read($, pendingAtom)
   if (!pending) return // Obsolete: the work finished or was resumed by hand.
+  if (!force && (await offNow($))) return
 
   if (!force) {
     await refreshLimits($)
@@ -416,7 +450,7 @@ async function revive($: EngineInterface, force: boolean) {
     if (block && block.resetsAt !== pending.resetsAt) {
       // A window is still over with a later reset (the 5-hour one moved on,
       // or the week ran out meanwhile): wait for it, or stop for the week.
-      await arm($, pending.reason, pending.heldText !== undefined ? { heldText: pending.heldText } : {})
+      await arm($, pending.reason)
       return
     }
   }
@@ -425,19 +459,12 @@ async function revive($: EngineInterface, force: boolean) {
   await setPending($, null)
   await update($, overrideAtom, () => 0)
   await refreshStatus($)
-  await $.prompt.submit({ text: pending.heldText ?? cfg.resumePrompt })
+  await $.prompt.submit({ text: cfg.resumePrompt })
 }
 
 async function stopAndArm($: EngineInterface, turnId: string) {
   const armed = await arm($, 'aborted-by-mod')
   if (armed) await $.turn.abort({ turnId })
-}
-
-async function hold($: EngineInterface, pending: Pending | null, text: string) {
-  if (!pending) return arm($, 'held-prompt', { heldText: text })
-  const held: Pending = { ...pending, reason: 'held-prompt', heldText: text }
-  await setPending($, held)
-  return held
 }
 
 // ---- The model's side: a note at the threshold, a tool to act on it -----
@@ -499,11 +526,12 @@ async function statusText($: EngineInterface) {
           (stoppedUntil > now ? `, stopped until ${dayTime(stoppedUntil)}` : '')
         : 'weekly: no reading yet',
     pending
-      ? `revive at ${resumeText(pending)} (${REASON_TEXT[pending.reason]}, ${WINDOW_TEXT[pending.window]} reset)` +
+      ? `revive at ${resumeText(pending)} (${reasonText(pending.reason)}, ${WINDOW_TEXT[pending.window]} reset)` +
         (pending.taskName ? `, Windows task ${pending.taskName}` : '')
       : 'nothing scheduled',
   ]
-  if (override > now) lines.push(`overridden until ${dayTime(override)}`)
+  if (override > now) lines.push(`out of the way until ${dayTime(override)}`)
+  if (await isOff($)) lines.unshift(`OFF: ${await offFilePath($)} exists; /${PLUGIN} on to switch it back on`)
   return lines.join('\n')
 }
 
@@ -523,13 +551,13 @@ async function cancelByUser($: EngineInterface) {
   if (!pending && !(stoppedUntil > now)) return 'Nothing scheduled.'
   return (
     (pending ? 'Revive cancelled' : 'Weekly stop lifted') +
-    '; the mod stays out of the way until the window resets.' +
-    (pending?.heldText ? `\nHeld prompt (not sent):\n${pending.heldText}` : '')
+    '; the mod stays out of the way until the window resets.'
   )
 }
 
 /** The model asks for a revive: on the window that is over, else the next known reset. */
 async function armByRequest($: EngineInterface) {
+  if (await isOff($)) return `limit-revive is switched off (${await offFilePath($)} exists); nothing scheduled.`
   await refreshLimits($)
   const now = await $.clock.now()
   const target = targetOf(now)
@@ -541,11 +569,7 @@ async function armByRequest($: EngineInterface) {
       'too far off to resume automatically: nothing scheduled. Stop at a clean point and say what is left.'
     )
   }
-  const previous = await read($, pendingAtom)
-  const armed = await arm($, 'requested', {
-    ...(previous?.heldText !== undefined ? { heldText: previous.heldText } : {}),
-    ...(mainTurnId !== undefined ? { turnId: mainTurnId } : {}),
-  })
+  const armed = await arm($, 'requested', mainTurnId !== undefined ? { turnId: mainTurnId } : {})
   if (!armed) return 'Nothing scheduled: no reset time is known.'
   return (
     `Armed: the session resumes at ${resumeText(armed)} (${WINDOW_TEXT[armed.window]} reset + ` +
@@ -581,17 +605,18 @@ async function registerTool($: EngineInterface) {
 
 export const register: Register = (on, options) => {
   cfg = {
-    threshold: num(options.thresholdPercent, 90),
+    threshold: num(options.thresholdPercent, 100),
     delayMs: num(options.delayMinutes, 5) * MINUTE,
+    // 2.x's finish-turn held prompts; it is gone, and an old setting falls back.
     mode: MODES.includes(options.mode as Mode) ? (options.mode as Mode) : 'resume-only',
     resumePrompt: String(options.resumePrompt || DEFAULT_PROMPT),
     useOsFallback: options.windowsFallback !== false,
     weeklyEnabled: options.weeklyEnabled !== false,
-    weeklyThreshold: num(options.weeklyThresholdPercent, 95),
+    weeklyThreshold: num(options.weeklyThresholdPercent, 100),
     weeklyWithinMs: num(options.weeklyReviveWithinHours, 12) * HOUR,
     weeklyMode: WEEKLY_MODES.includes(options.weeklyMode as WeeklyMode)
       ? (options.weeklyMode as WeeklyMode)
-      : 'finish-turn',
+      : 'notify-only',
   }
 
   // ---- Hooks -----------------------------------------------------------------
@@ -602,8 +627,8 @@ export const register: Register = (on, options) => {
     isBackground = Boolean(await $.env.get('CLAUDE_JOB_DIR'))
     await $.command.register({
       name: PLUGIN,
-      description: 'Auto-resume after the 5-hour or weekly limit: status | cancel | now',
-      argumentHint: '[status|cancel|now]',
+      description: 'Auto-resume after the 5-hour or weekly limit: status | cancel | now | off | on',
+      argumentHint: '[status|cancel|now|off|on]',
       immediate: true,
     })
     await registerTool($)
@@ -615,7 +640,9 @@ export const register: Register = (on, options) => {
     else if (stoppedUntil) await update($, weeklyStopAtom, () => 0)
 
     const pending = await read($, pendingAtom)
-    if (pending) {
+    if (await offNow($)) {
+      // Switched off: nothing of this session's is restarted or adopted.
+    } else if (pending) {
       // A hot reload: the module's timer was dropped, the state was not.
       await startTimer($, pending)
     } else {
@@ -658,7 +685,7 @@ export const register: Register = (on, options) => {
       // finished turn makes a revive obsolete.
       const armedForThisTurn = pending?.reason === 'requested' && pending.turnId === e.turnId
       if (!armedForThisTurn) await clear($, 'the session finished')
-    } else if (e.reason === 'error' && !(await read($, pendingAtom))) {
+    } else if (e.reason === 'error' && !(await read($, pendingAtom)) && !(await isOff($))) {
       await refreshLimits($)
       const now = await $.clock.now()
       const fiveOver = fiveHour !== undefined && fiveHour.percentUsed >= cfg.threshold
@@ -676,6 +703,10 @@ export const register: Register = (on, options) => {
     const turnId = mainTurnId
     if (turnId === undefined) return result
     const now = await $.clock.now()
+    // Only a turn already running when a threshold is crossed is ever acted
+    // on: a prompt the person typed over the threshold set the override.
+    if (!overWindow('five_hour', now) && !overWindow('seven_day', now)) return result
+    if (await offNow($)) return result
     await noteCrossings($, now)
     if (await isOverridden($, now)) return result
 
@@ -702,34 +733,18 @@ export const register: Register = (on, options) => {
     const byPerson = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
     if (!byPerson) return next(e)
 
+    // A prompt the person types always goes through, untouched, in every mode.
+    // Typed over a threshold, it also keeps the mod from stopping the turn it
+    // starts: only a turn already running when the threshold is crossed is.
     const now = await $.clock.now()
     const pending = await read($, pendingAtom)
-    const overridden = await isOverridden($, now)
-
-    const weekly = overridden ? undefined : weeklyFarReset(now)
-    if (weekly && cfg.weeklyMode !== 'notify-only') {
-      await stopForWeek($, weekly)
-      return {
-        drop: `${PLUGIN}: the weekly limit is over ${cfg.weeklyThreshold}%; it resets ${dayTime(Date.parse(weekly))}. /${PLUGIN} cancel to go on anyway.`,
-      }
-    }
-
-    if (cfg.mode === 'finish-turn' && blocking(now) && !overridden) {
-      const armed = await hold($, pending, e.text)
-      if (armed) {
-        return {
-          drop: `${PLUGIN}: held until ${resumeText(armed)}; /${PLUGIN} cancel to stop holding.`,
-        }
-      }
-      return next(e)
-    }
-
     if (pending) {
-      // The person resumed by hand: the timer is obsolete, and the mod stays
-      // out of the way until the window resets.
+      // The person resumed by hand: the timer is obsolete.
       await clear($, 'you resumed manually')
-      await update($, overrideAtom, () => Date.parse(pending.resetsAt) || 0)
+      await overrideUntil($, Date.parse(pending.resetsAt) || 0)
     }
+    const block = blocking(now)
+    if (block) await overrideUntil($, Date.parse(block.resetsAt) || 0)
     return next(e)
   }).catch(($, e, next) => next(e)) // Never swallow a prompt because of this mod.
 
@@ -742,6 +757,20 @@ export const register: Register = (on, options) => {
     const action = e.args.trim().toLowerCase() || 'status'
 
     if (action === 'cancel') return { text: await cancelByUser($) }
+
+    if (action === 'off') {
+      const file = await offFilePath($)
+      await $.fs.write(file, `Created by /${PLUGIN} off. Delete this file (or run /${PLUGIN} on) to switch limit-revive back on.
+`)
+      await cancelByUser($)
+      return { text: `limit-revive is off in every session (${file}). /${PLUGIN} on switches it back on.` }
+    }
+
+    if (action === 'on') {
+      const file = await offFilePath($)
+      if (await isOff($)) await $.fs.remove(file)
+      return { text: 'limit-revive is on.' }
+    }
 
     if (action === 'now') {
       if (!(await read($, pendingAtom))) return { text: 'Nothing scheduled.' }
