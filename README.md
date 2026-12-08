@@ -225,10 +225,10 @@ A Windows task that is already scheduled expires by itself; to remove it now:
 `Get-ScheduledTask ClaudeLimitRevive_* | Unregister-ScheduledTask -Confirm:$false`. Handoff files left in
 `~/.claude/handoffs` can be deleted.
 
-<!-- bundle:start (copied from claude-launcher/docs/bundle-section.md; edit it there and copy to all six READMEs) -->
+<!-- bundle:start (copied from claude-launcher/docs/bundle-section.md; edit it there and copy to all seven READMEs) -->
 ## Install the whole set
 
-This is one of six small tools that work well together. Each installs on its own, or get them all with one command:
+This is one of seven small tools that work well together. Each installs on its own, or get them all with one command:
 
 | Tool | What it does | Runs on |
 | --- | --- | --- |
@@ -238,6 +238,7 @@ This is one of six small tools that work well together. Each installs on its own
 | [claude-statusline](https://github.com/lucaslobasso/claude-statusline) | A status line with model, context, branch, and usage only when it gets high | Any |
 | [claude-sessions](https://github.com/lucaslobasso/claude-sessions) | limit-revive resumes unfinished work after the 5-hour or weekly limit resets, context-handoff continues in a fresh session before the context fills, subagentify splits planned work across Opus and Sonnet subagents | Any |
 | [language-spinner](https://github.com/lucaslobasso/claude-language-spinner) | The "thinking" spinner shows words in a language you are learning | Any |
+| [claude-actions](https://github.com/lucaslobasso/claude-actions) | A voice toggle and a handoff button floating above the prompt | Any |
 
 **Windows** (PowerShell 7):
 
@@ -260,7 +261,7 @@ curl -fsSL https://raw.githubusercontent.com/lucaslobasso/claude-launcher/main/b
 The plugins, in a shell:
 
 ```sh
-for p in boxed-messages statusline language-spinner; do
+for p in boxed-messages statusline language-spinner actions; do
   claude plugin marketplace add "lucaslobasso/claude-$p"
   claude plugin install "$p@claude-$p" --scope user
 done
