@@ -3,14 +3,14 @@
   "owner": { "name": "Lucas Lobasso", "url": "https://github.com/lucaslobasso" },
   "metadata": {
     "description": "Session lifecycle tools for Claude Code: revive after the 5-hour and weekly limits, hand off to a fresh session before the context fills, split planned work across Opus and Sonnet subagents",
-    "version": "2.0.0"
+    "version": "3.0.0"
   },
   "plugins": [
     {
       "name": "limit-revive",
       "source": "./plugins/limit-revive",
-      "description": "Auto-resume a session after the 5-hour or weekly usage limit resets, only when work is unfinished; stop at the weekly threshold when its reset is far away.",
-      "version": "2.0.0",
+      "description": "Auto-resume a session after the 5-hour or weekly usage limit resets, only when work is unfinished. Never holds or drops a prompt you type.",
+      "version": "3.0.0",
       "category": "productivity",
       "keywords": ["usage", "rate-limit", "resume", "automation"]
     },

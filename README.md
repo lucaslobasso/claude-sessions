@@ -13,7 +13,7 @@ Three Claude Code plugins that keep long sessions going without you watching the
 
 | Plugin | Version | What it does |
 | --- | --- | --- |
-| [**limit-revive**](#limit-revive) | 2.0.0 | Resumes unfinished work after the **5-hour** limit resets, and after the **weekly** limit when its reset is less than 12 hours away. With the weekly reset further off, it stops at the threshold instead. |
+| [**limit-revive**](#limit-revive) | 3.0.0 | Resumes unfinished work after the **5-hour** limit resets, and after the **weekly** limit when its reset is less than 12 hours away. It never holds, drops or stops a prompt you type. |
 | [**context-handoff**](#context-handoff) | 1.0.0 | When the context window passes a threshold, Claude writes a handoff file and a **fresh session** picks it up on the same model in auto mode. |
 | [**subagentify**](#subagentify) | 1.0.0 | When Claude plans, the work is split into **subagents**, each on **Opus or Sonnet** as the task requires. |
 
@@ -66,62 +66,88 @@ claude plugin install limit-revive@claude-sessions --scope user
 
 ## limit-revive
 
-When a usage limit is close **and there is unfinished work**, limit-revive schedules a resume for the reset time plus a
-few minutes. At that time it sends "continue where you left off" into the same session. Work that already finished is
-never "continued".
+When a usage limit cuts off **unfinished work**, limit-revive schedules a resume for the reset time plus a few minutes.
+At that time it sends "continue where you left off" into the same session. Work that already finished is never
+"continued".
 
 - **5-hour window:** always revived after the reset.
 - **Weekly window:** revived the same way when the reset is within `weeklyReviveWithinHours` (12). With the reset
-  further away, the session **stops at the threshold** according to `weeklyMode`, and nothing is scheduled.
+  further away, nothing is scheduled and `weeklyMode` decides what happens to the running turn.
 - The 5-hour revive checks the weekly window first, so a session is never resumed into an exhausted week.
+- **A prompt you type always goes through**, in every mode: it is never held, dropped, or stopped by the plugin. The
+  plugin only acts on a turn that is already running when usage reaches the threshold.
 - Claude can call it itself through the `limit_revive` tool (`status`, `arm`, `cancel`). When a threshold is crossed,
-  Claude gets one note asking it to wrap up at a point it can resume from.
+  Claude gets one note asking it to finish the current step at a point it can resume from.
 
 | Setting | Default | Values | What it does |
 | --- | --- | --- | --- |
-| `thresholdPercent` | `90` | 0 to 100 | 5-hour usage percent at which the plugin gets involved |
+| `thresholdPercent` | `100` | 0 to 100 | 5-hour usage percent at which the plugin acts on the running turn |
 | `delayMinutes` | `5` | minutes | How long after a reset to resume |
-| `mode` | `resume-only` | `resume-only` / `finish-turn` / `stop-now` | How a revive is set up (below) |
+| `mode` | `resume-only` | `resume-only` / `stop-now` | What happens at the 5-hour threshold (below) |
 | `resumePrompt` | `The usage limit has reset. Continue exactly where you left off.` | text | Sent to the session when it resumes |
 | `windowsFallback` | `true` | true / false | Windows only: also schedule a task that reopens the session if its window was closed |
 | `weeklyEnabled` | `true` | true / false | Watch the weekly window too |
-| `weeklyThresholdPercent` | `95` | 0 to 100 | Weekly usage percent at which the plugin gets involved |
-| `weeklyReviveWithinHours` | `12` | hours | A weekly reset closer than this is revived; a later one is a stop |
-| `weeklyMode` | `finish-turn` | `finish-turn` / `stop-now` / `notify-only` | What a weekly stop does |
+| `weeklyThresholdPercent` | `100` | 0 to 100 | Weekly usage percent at which the plugin acts on the running turn |
+| `weeklyReviveWithinHours` | `12` | hours | A weekly reset closer than this is revived; a later one is not |
+| `weeklyMode` | `notify-only` | `notify-only` / `stop-now` | What happens at the weekly threshold when its reset is far off (below) |
 
-**Modes:**
+**Modes** (5-hour, and a weekly reset within `weeklyReviveWithinHours`):
 
-- `resume-only` (default): never interrupts. Only a turn that died at the limit is resumed.
-- `finish-turn`: lets the running turn finish, holds prompts you type over the threshold, and sends them after the
-  reset.
-- `stop-now`: stops the running turn at the threshold to save what is left of the window, and resumes it after the
-  reset.
+- `resume-only` (default): never interrupts. A turn that died at the limit is resumed after the reset.
+- `stop-now`: stops the turn that is running when the threshold is crossed, to save what is left of the window, and
+  resumes it after the reset. A prompt you type after that runs normally and is not stopped.
 
 **Weekly modes** (reset more than `weeklyReviveWithinHours` away, nothing scheduled):
 
-- `finish-turn` (default): lets the running turn finish and turns away new prompts until the reset (or until you run
-  `/limit-revive cancel`).
-- `stop-now`: stops the running turn at the threshold.
-- `notify-only`: a notice for you and for Claude, nothing else.
+- `notify-only` (default): a notice for you, and a note asking Claude to finish the step cleanly.
+- `stop-now`: stops the turn that is running when the threshold is crossed, once. Prompts you type afterwards run
+  normally.
+
+Lower thresholds (say 90) give Claude room to wrap up before the hard limit; at `100` the plugin only steps in when the
+limit is actually reached. Settings from 2.x that no longer exist fall back to the default: `mode: finish-turn` becomes
+`resume-only`, `weeklyMode: finish-turn` becomes `notify-only`.
 
 | Command | What it does |
 | --- | --- |
 | `/limit-revive status` | Settings, the 5-hour and weekly readings, and what is scheduled |
-| `/limit-revive cancel` | Drops the scheduled resume (and any held prompt). The plugin stays out of the way until the window resets |
+| `/limit-revive cancel` | Drops the scheduled resume (or a weekly stop). The plugin stays out of the way until the window resets |
 | `/limit-revive now` | Resumes right away instead of waiting |
+| `/limit-revive off` | Switches the plugin off in every session (creates the off file, below) and cancels what is scheduled |
+| `/limit-revive on` | Switches it back on (deletes the off file) |
 
-While a resume is scheduled, the status bar shows `⏸ revive at 14:05 (turn stopped at the limit)`. During a weekly stop
-it shows `⏹ weekly limit, resets Mon 09:00`.
+None of these need Claude or the `limit_revive` tool: they run in the plugin itself.
+
+**The off switch.** While the file `~/.claude/limit-revive.off` exists (`$CLAUDE_CONFIG_DIR/limit-revive.off` if you
+set that variable), limit-revive does nothing in any session: no stops, no revives, and a pending revive is dropped
+the next time the plugin looks (before it fires). You can create it from any shell, without Claude:
+
+```powershell
+# Windows (PowerShell): switch off, and delete any scheduled revive tasks
+New-Item -ItemType File -Force "$HOME\.claude\limit-revive.off"
+Get-ScheduledTask -TaskName 'ClaudeLimitRevive_*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
+```
+
+```sh
+# macOS / Linux
+touch ~/.claude/limit-revive.off
+```
+
+Delete the file (or run `/limit-revive on`) to switch it back on.
+
+While a resume is scheduled, the status bar shows `⏸ revive at 14:05 (turn stopped at the limit)`. After a weekly
+`stop-now` it shows `⏹ weekly limit, resets Mon 09:00`.
 
 <details>
 <summary>How it works, and the Windows fallback</summary>
 
 1. Every usage reading (`session.measure`) updates the 5-hour and weekly percent and reset time.
-2. When a turn ends at the limit, or a threshold is passed in `finish-turn` / `stop-now` mode, the plugin arms a timer
-   for **reset + `delayMinutes`** and shows it in the status bar.
-3. A turn that finishes normally, or a prompt you type, cancels the timer: there is nothing left to continue.
-4. When the timer fires and the window really has reset, it submits `resumePrompt` (or your held prompt). If usage is
-   still high with a new reset time, it re-arms instead.
+2. When a turn ends at the limit, or (in `stop-now` mode) a running turn crosses the threshold, the plugin arms a
+   timer for **reset + `delayMinutes`** and shows it in the status bar.
+3. A turn that finishes normally, or a prompt you type, cancels the timer: there is nothing left to continue. A prompt
+   you type is always passed through as is; when usage is already over a threshold, the plugin also stays out of the
+   way of the turn it starts, until that window resets.
+4. When the timer fires and the window really has reset, it submits `resumePrompt`. If usage is still high with a new
+   reset time, it re-arms instead. If the off file exists by then, it does nothing.
 
 With `windowsFallback` on, Windows also gets a one-shot Task Scheduler job (`ClaudeLimitRevive_<id>`) 2 minutes after
 the in-session timer. It opens Windows Terminal with `claude --resume <session> "<prompt>"`, so the session comes back
@@ -202,8 +228,14 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed.
 - **`/limit-revive` or `/context-handoff` is an unknown command.** Start a new session after installing, and check that
   `claude plugin list` shows the plugin enabled.
 - **"5-hour window: no reading yet".** Claude Code reports usage after the first reply of a session. Send any prompt.
-- **It didn't resume.** It only resumes unfinished work: a turn that finished normally cancels the timer by design.
-  `/limit-revive status` shows what is scheduled.
+- **It didn't resume.** It only resumes unfinished work: a turn that finished normally, or a prompt you typed, cancels
+  the timer by design. `/limit-revive status` shows what is scheduled, and says `OFF` if the off file exists.
+- **I want it to stop right now.** Run `/limit-revive cancel` (this window) or `/limit-revive off` (every session). If
+  the command is not available, create the off file from a shell (see [the off switch](#limit-revive)); on Windows
+  also remove the scheduled tasks with the `Unregister-ScheduledTask` line there. Disabling the plugin
+  (`claude plugin disable limit-revive@claude-sessions`) works too.
+- **Updating from 2.x.** The defaults changed: both thresholds are `100`, `finish-turn` is gone from `mode` and
+  `weeklyMode`, and `weeklyMode` defaults to `notify-only`. Nothing holds or drops your prompts any more.
 - **"Windows task not scheduled".** PowerShell or Task Scheduler refused the job (some managed PCs block it), or
   `claude` is not on your PATH. The in-session timer still works while the window stays open. Set `windowsFallback`
   to false to stop the notice.
